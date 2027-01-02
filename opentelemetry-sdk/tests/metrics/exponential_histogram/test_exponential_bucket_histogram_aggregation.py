@@ -7,7 +7,7 @@
 from inspect import currentframe
 from itertools import permutations
 from logging import WARNING
-from math import inf, ldexp
+from math import inf, ldexp, nextafter
 from random import Random, randrange
 from sys import float_info, maxsize
 from time import time_ns
@@ -1212,3 +1212,90 @@ class TestExponentialBucketHistogramAggregation(TestCase):
                 self.assertEqual(result.negative, expected.negative)
                 self.assertEqual(result.min, expected.min)
                 self.assertEqual(result.max, expected.max)
+
+    def test_downscale_near_power_of_two_boundaries(self):
+        now = time_ns()
+        ctx = Context()
+
+        # High boundary: value just above 2**191 after 2**32 at max_size=160
+        high_v1 = 4294967296.0
+        high_v2 = nextafter(ldexp(1.0, 191), inf)
+        high_agg = _ExponentialBucketHistogramAggregation(
+            Mock(),
+            _default_reservoir_factory(_ExponentialBucketHistogramAggregation),
+            AggregationTemporality.DELTA,
+            0,
+        )
+        high_agg.aggregate(Measurement(high_v1, now, Mock(), ctx))
+        high_agg.aggregate(Measurement(high_v2, now, Mock(), ctx))
+        high_point = high_agg.collect(AggregationTemporality.DELTA, 0)
+        self.assertEqual(high_point.count, 2)
+        self.assertLessEqual(len(high_point.positive.bucket_counts), 160)
+        self.assertEqual(sum(high_point.positive.bucket_counts), 2)
+        high_mapping = _ExponentialBucketHistogramAggregation._new_mapping(high_point.scale)
+        self.assertEqual(
+            high_point.positive.bucket_counts[high_mapping.map_to_index(high_v1) - high_point.positive.offset],
+            1,
+        )
+        self.assertEqual(
+            high_point.positive.bucket_counts[high_mapping.map_to_index(high_v2) - high_point.positive.offset],
+            1,
+        )
+
+        # Low boundary in DELTA mode: value just below 4.0 after 2**162 at max_size=160
+        low_v1 = 2.0**162
+        low_v2 = nextafter(4.0, 0.0)
+        low_agg = _ExponentialBucketHistogramAggregation(
+            Mock(),
+            _default_reservoir_factory(_ExponentialBucketHistogramAggregation),
+            AggregationTemporality.DELTA,
+            0,
+        )
+        low_agg.aggregate(Measurement(low_v1, now, Mock(), ctx))
+        low_agg.aggregate(Measurement(low_v2, now, Mock(), ctx))
+        low_point = low_agg.collect(AggregationTemporality.DELTA, 0)
+        self.assertEqual(low_point.count, 2)
+        self.assertLessEqual(len(low_point.positive.bucket_counts), 160)
+        self.assertEqual(sum(low_point.positive.bucket_counts), 2)
+        low_mapping = _ExponentialBucketHistogramAggregation._new_mapping(low_point.scale)
+        self.assertEqual(
+            low_point.positive.bucket_counts[low_mapping.map_to_index(low_v1) - low_point.positive.offset],
+            1,
+        )
+        self.assertEqual(
+            low_point.positive.bucket_counts[low_mapping.map_to_index(low_v2) - low_point.positive.offset],
+            1,
+        )
+
+    def test_downscale_loops_when_remapped_index_exceeds_max_size(self):
+        now = time_ns()
+        ctx = Context()
+        agg = _ExponentialBucketHistogramAggregation(
+            Mock(),
+            _default_reservoir_factory(_ExponentialBucketHistogramAggregation),
+            AggregationTemporality.DELTA,
+            0,
+            max_size=4,
+            max_scale=2,
+        )
+
+        class ShiftingMapping:
+            def __init__(self, scale: int):
+                self.scale = scale
+
+            def map_to_index(self, value: float) -> int:
+                # Force a 1-bucket outward shift at scale 1 after initial downscale
+                if self.scale == 2:
+                    return 0 if value == 1.0 else 7
+                if self.scale == 1:
+                    return 4  # span 4 - 0 == 4 >= max_size (4)
+                return 0 if value == 1.0 else 1
+
+        with patch.object(agg, "_new_mapping", side_effect=ShiftingMapping):
+            agg._mapping = ShiftingMapping(2)
+            agg.aggregate(Measurement(1.0, now, Mock(), ctx))
+            agg.aggregate(Measurement(2.0, now, Mock(), ctx))
+
+        point = agg.collect(AggregationTemporality.DELTA, 0)
+        self.assertEqual(point.scale, 0)
+        self.assertEqual(point.positive.bucket_counts, [1, 1])

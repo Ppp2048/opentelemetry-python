@@ -711,34 +711,28 @@ class _ExponentialBucketHistogramAggregation(_Aggregation[ExponentialHistogramDa
             # are constant in size and amount.
             index = self._mapping.map_to_index(measurement_value)
 
-            is_rescaling_needed = False
-            low, high = 0, 0
-
             if len(value) == 0:
                 value.index_start = index
                 value.index_end = index
                 value.index_base = index
 
-            elif index < value.index_start and (value.index_end - index) >= self._max_size:
-                is_rescaling_needed = True
-                low = index
-                high = value.index_end
+            else:
+                # Re-check after rescaling because scale-transition rounding
+                # can shift the recomputed index by one bucket.
+                while (index < value.index_start and (value.index_end - index) >= self._max_size) or (
+                    index > value.index_end and (index - value.index_start) >= self._max_size
+                ):
+                    low = min(index, value.index_start)
+                    high = max(index, value.index_end)
+                    scale_change = self._get_scale_change(low, high)
+                    self._downscale(
+                        scale_change,
+                        self._value_positive,
+                        self._value_negative,
+                    )
+                    self._mapping = self._new_mapping(self._mapping.scale - scale_change)
 
-            elif index > value.index_end and (index - value.index_start) >= self._max_size:
-                is_rescaling_needed = True
-                low = value.index_start
-                high = index
-
-            if is_rescaling_needed:
-                scale_change = self._get_scale_change(low, high)
-                self._downscale(
-                    scale_change,
-                    self._value_positive,
-                    self._value_negative,
-                )
-                self._mapping = self._new_mapping(self._mapping.scale - scale_change)
-
-                index = self._mapping.map_to_index(measurement_value)
+                    index = self._mapping.map_to_index(measurement_value)
 
             self._scale = self._mapping.scale
 

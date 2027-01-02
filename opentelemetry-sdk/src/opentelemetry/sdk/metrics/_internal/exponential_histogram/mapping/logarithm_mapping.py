@@ -98,10 +98,17 @@ class LogarithmMapping(Mapping):
         if fraction == 0.5:
             return ((exp_ - 1) << self._scale) - 1
 
-        return min(
-            floor(log(value) * self._scale_factor),
+        # Split out the exact IEEE-754 exponent so log(fraction * 2) operates
+        # strictly within (1.0, 2.0), and clamp to this exponent's bucket span
+        # so LogarithmMapping agrees with ExponentMapping(0).
+        exp_ -= 1
+        min_index = exp_ << self._scale
+        max_index = min(
+            ((exp_ + 1) << self._scale) - 1,
             self._max_normal_lower_boundary_index,
         )
+        index = min_index + floor(log(fraction * 2) * self._scale_factor)
+        return min(max(index, min_index), max_index)
 
     def get_lower_boundary(self, index: int) -> float:
         if index >= self._max_normal_lower_boundary_index:

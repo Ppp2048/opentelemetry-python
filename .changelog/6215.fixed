@@ -1,0 +1,1 @@
+`opentelemetry-sdk`: fix LogarithmMapping power-of-two precision and re-check span after downscale

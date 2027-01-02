@@ -11,6 +11,9 @@ from opentelemetry.sdk.metrics._internal.exponential_histogram.mapping.errors im
     MappingOverflowError,
     MappingUnderflowError,
 )
+from opentelemetry.sdk.metrics._internal.exponential_histogram.mapping.exponent_mapping import (
+    ExponentMapping,
+)
 from opentelemetry.sdk.metrics._internal.exponential_histogram.mapping.ieee_754 import (
     MAX_NORMAL_EXPONENT,
     MAX_NORMAL_VALUE,
@@ -184,3 +187,28 @@ class TestLogarithmMapping(TestCase):
 
             with self.assertRaises(MappingUnderflowError):
                 logarithm_mapping.get_lower_boundary(min_index - 1)
+
+    def test_logarithm_matches_exponent_mapping_at_power_of_two_boundaries(self):
+        exponent_mapping = ExponentMapping(0)
+        for scale in range(LogarithmMapping._min_scale, LogarithmMapping._max_scale + 1):
+            logarithm_mapping = LogarithmMapping(scale)
+            for exp in (-1021, -50, -1, 0, 1, 2, 3, 10, 191, 1022, 1023):
+                power_of_two = ldexp(1.0, exp)
+                self.assertEqual(
+                    logarithm_mapping.map_to_index(power_of_two) >> scale,
+                    exponent_mapping.map_to_index(power_of_two),
+                )
+
+                above = nextafter(power_of_two, inf)
+                self.assertEqual(logarithm_mapping.map_to_index(above), exp << scale)
+                self.assertEqual(
+                    logarithm_mapping.map_to_index(above) >> scale,
+                    exponent_mapping.map_to_index(above),
+                )
+
+                below = nextafter(power_of_two, 0.0)
+                self.assertEqual(logarithm_mapping.map_to_index(below), (exp << scale) - 1)
+                self.assertEqual(
+                    logarithm_mapping.map_to_index(below) >> scale,
+                    exponent_mapping.map_to_index(below),
+                )
