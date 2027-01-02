@@ -11,6 +11,7 @@ import os
 import threading
 import warnings
 from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from threading import Lock
 from time import time_ns
@@ -480,6 +481,20 @@ class ConcurrentMultiLogRecordProcessor(LogRecordProcessor):
         self._lock = threading.Lock()
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
         self._shutdown = False
+        self._worker_local = threading.local()
+
+    def _run_in_worker(
+        self,
+        fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        depth = getattr(self._worker_local, "depth", 0)
+        self._worker_local.depth = depth + 1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._worker_local.depth = depth
 
     def add_log_record_processor(self, log_record_processor: LogRecordProcessor) -> None:
         with self._lock:
@@ -491,10 +506,34 @@ class ConcurrentMultiLogRecordProcessor(LogRecordProcessor):
         *args: Any,
         **kwargs: Any,
     ):
+        futures: list[concurrent.futures.Future[None]] = []
         with self._lock:
             if self._shutdown:
                 return
-            futures = [self._executor.submit(func(lp), *args, **kwargs) for lp in self._log_record_processors]
+            processors = self._log_record_processors
+            in_worker = getattr(self._worker_local, "depth", 0) > 0
+            if not in_worker:
+                futures = [
+                    self._executor.submit(
+                        copy_context().run,
+                        self._run_in_worker,
+                        func(lp),
+                        args,
+                        kwargs,
+                    )
+                    for lp in processors
+                ]
+        if in_worker:
+            first_error: Exception | None = None
+            for lp in processors:
+                try:
+                    func(lp)(*args, **kwargs)
+                except Exception as exc:  # pylint: disable=broad-exception-caught
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+            return
         for future in futures:
             future.result()
 
@@ -539,15 +578,39 @@ class ConcurrentMultiLogRecordProcessor(LogRecordProcessor):
         def _shutdown(lp: LogRecordProcessor) -> None:
             lp.shutdown(timeout_millis=max(0, (deadline_ns - time_ns()) / 1e6))
 
+        futures: list[concurrent.futures.Future[None]] = []
         with self._lock:
             if self._shutdown:
                 return
             self._shutdown = True
-            futures = [self._executor.submit(_shutdown, lp) for lp in self._log_record_processors]
+            processors = self._log_record_processors
+            in_worker = getattr(self._worker_local, "depth", 0) > 0
+            if not in_worker:
+                futures = [
+                    self._executor.submit(
+                        copy_context().run,
+                        self._run_in_worker,
+                        _shutdown,
+                        (lp,),
+                        {},
+                    )
+                    for lp in processors
+                ]
         try:
-            done_futures, _ = concurrent.futures.wait(futures, max(0, (deadline_ns - time_ns()) / 1e9))
-            for future in done_futures:
-                future.result()
+            if in_worker:
+                first_error: Exception | None = None
+                for lp in processors:
+                    try:
+                        _shutdown(lp)
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        if first_error is None:
+                            first_error = exc
+                if first_error is not None:
+                    raise first_error
+            else:
+                done_futures, _ = concurrent.futures.wait(futures, max(0, (deadline_ns - time_ns()) / 1e9))
+                for future in done_futures:
+                    future.result()
         finally:
             # Return at the deadline instead of waiting on log processors or
             # in-flight operations still running on the executor.
@@ -564,10 +627,34 @@ class ConcurrentMultiLogRecordProcessor(LogRecordProcessor):
             True if all the log processors flushes the logs within timeout,
             False otherwise.
         """
+        futures: list[concurrent.futures.Future[bool]] = []
         with self._lock:
             if self._shutdown:
                 return False
-            futures = [self._executor.submit(lp.force_flush, timeout_millis) for lp in self._log_record_processors]
+            processors = self._log_record_processors
+            in_worker = getattr(self._worker_local, "depth", 0) > 0
+            if not in_worker:
+                futures = [
+                    self._executor.submit(
+                        copy_context().run,
+                        self._run_in_worker,
+                        lp.force_flush,
+                        (timeout_millis,),
+                        {},
+                    )
+                    for lp in processors
+                ]
+
+        if in_worker:
+            deadline_ns = time_ns() + timeout_millis * 1_000_000
+            all_flushed = True
+            for lp in processors:
+                current_ts = time_ns()
+                if current_ts >= deadline_ns:
+                    return False
+                if lp.force_flush((deadline_ns - current_ts) // 1_000_000) is False:
+                    all_flushed = False
+            return all_flushed
 
         done_futures, not_done_futures = concurrent.futures.wait(futures, timeout_millis / 1e3)
 

@@ -9,6 +9,7 @@ import unittest
 from abc import ABC, abstractmethod
 from unittest.mock import Mock, patch
 
+from opentelemetry.context import attach, detach, get_value, set_value
 from opentelemetry.logs import LogRecord, SeverityNumber
 from opentelemetry.sdk.logs._internal import (
     ConcurrentMultiLogRecordProcessor,
@@ -16,6 +17,11 @@ from opentelemetry.sdk.logs._internal import (
     LogRecordProcessor,
     ReadWriteLogRecord,
     SynchronousMultiLogRecordProcessor,
+)
+from opentelemetry.sdk.logs._internal.export import (
+    LogRecordExporter,
+    LogRecordExportResult,
+    SimpleLogRecordProcessor,
 )
 
 
@@ -455,3 +461,75 @@ class TestConcurrentMultiLogRecordProcessor(MultiLogRecordProcessorTestBase, uni
             emit_thread.join(5)
 
         processor.shutdown.assert_called_once()
+
+    def test_on_emit_and_force_flush_propagate_contextvars(self):
+        multi_log_record_processor = ConcurrentMultiLogRecordProcessor(max_workers=2)
+        seen_on_emit = []
+        seen_force_flush = []
+
+        class ContextCapturingProcessor(LogRecordProcessor):
+            def on_emit(self, log_record):
+                seen_on_emit.append(get_value("ctx-key"))
+
+            def shutdown(self, timeout_millis: float = 30_000, **_kwargs):
+                pass
+
+            def force_flush(self, timeout_millis: int = 30000) -> bool:
+                seen_force_flush.append(get_value("ctx-key"))
+                return True
+
+        multi_log_record_processor.add_log_record_processor(ContextCapturingProcessor())
+        multi_log_record_processor.add_log_record_processor(ContextCapturingProcessor())
+
+        token = attach(set_value("ctx-key", "ctx-value"))
+        try:
+            multi_log_record_processor.on_emit(self.make_record())
+            self.assertTrue(multi_log_record_processor.force_flush())
+        finally:
+            detach(token)
+            multi_log_record_processor.shutdown()
+
+        self.assertEqual(seen_on_emit, ["ctx-value", "ctx-value"])
+        self.assertEqual(seen_force_flush, ["ctx-value", "ctx-value"])
+
+    def test_reentrant_on_emit_stops_at_recursion_guard_without_deadlock(self):
+        for max_workers in (1, 2):
+            with self.subTest(max_workers=max_workers):
+                processor = ConcurrentMultiLogRecordProcessor(max_workers=max_workers)
+                provider = LoggerProvider(multi_log_record_processor=processor)
+
+                class ReentrantExporter(LogRecordExporter):
+                    def __init__(self):
+                        self.calls = 0
+
+                    def export(self, batch):
+                        self.calls += 1
+                        provider.get_logger("repro").emit(LogRecord(body=f"nested-{self.calls}"))
+                        return LogRecordExportResult.SUCCESS
+
+                    def shutdown(self, **_kwargs):
+                        pass
+
+                    def force_flush(self, timeout_millis=30000):
+                        return True
+
+                exporter = ReentrantExporter()
+                provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+
+                try:
+                    with self.assertLogs(
+                        logger="opentelemetry.sdk.logs._internal.export.propagate.false",
+                        level="WARNING",
+                    ) as logs:
+                        emit_thread = threading.Thread(
+                            target=lambda: provider.get_logger("repro").emit(LogRecord(body="root")),
+                            daemon=True,
+                        )
+                        emit_thread.start()
+                        emit_thread.join(timeout=5.0)
+
+                    self.assertFalse(emit_thread.is_alive())
+                    self.assertEqual(exporter.calls, 4)
+                    self.assertTrue(any("recursive loop" in msg for msg in logs.output))
+                finally:
+                    provider.shutdown()
